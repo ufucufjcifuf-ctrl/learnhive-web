@@ -13,6 +13,10 @@ import { UserProfile } from "@/types";
 export type { UserProfile };
 
 const PROFILE_CACHE_KEY = "mcqhub_user_profile";
+const LAST_USER_SYNC_KEY = "learnhive_last_user_sync_at";
+const LAST_SYNCED_UID_KEY = "learnhive_last_synced_uid";
+const USER_SYNC_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
+
 const inflightSync = new Map<string, Promise<UserProfile | null>>();
 let pendingManualAuthPromise: Promise<unknown> | null = null;
 
@@ -23,6 +27,8 @@ export function getPendingManualAuth(): Promise<unknown> | null {
 export function clearCachedUserProfile(): void {
   if (typeof window !== "undefined") {
     localStorage.removeItem(PROFILE_CACHE_KEY);
+    localStorage.removeItem(LAST_USER_SYNC_KEY);
+    localStorage.removeItem(LAST_SYNCED_UID_KEY);
   }
 }
 
@@ -33,6 +39,17 @@ export function getCachedUserProfile(): UserProfile | null {
     return raw ? (JSON.parse(raw) as UserProfile) : null;
   } catch {
     return null;
+  }
+}
+
+function saveSyncedUserCache(user: UserProfile): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(PROFILE_CACHE_KEY, JSON.stringify(user));
+    localStorage.setItem(LAST_USER_SYNC_KEY, String(Date.now()));
+    localStorage.setItem(LAST_SYNCED_UID_KEY, user.uid);
+  } catch {
+    // Ignore storage quota errors
   }
 }
 
@@ -57,8 +74,8 @@ export async function syncUserWithBackend(extra?: {
       },
     });
 
-    if (typeof window !== "undefined" && res.user) {
-      localStorage.setItem(PROFILE_CACHE_KEY, JSON.stringify(res.user));
+    if (res.user) {
+      saveSyncedUserCache(res.user);
     }
     return { user: res.user, error: null };
   } catch (err) {
@@ -71,7 +88,7 @@ export async function syncUserWithBackend(extra?: {
   }
 }
 
-export async function fetchUserProfile(uid: string): Promise<UserProfile | null> {
+export async function fetchUserProfile(uid: string, force = false): Promise<UserProfile | null> {
   if (pendingManualAuthPromise) {
     await pendingManualAuthPromise.catch(() => {});
   }
@@ -79,16 +96,32 @@ export async function fetchUserProfile(uid: string): Promise<UserProfile | null>
   const fbUser = auth.currentUser;
   if (!fbUser || fbUser.uid !== uid) return null;
 
-  const existingPromise = inflightSync.get(uid);
+  if (!force && typeof window !== "undefined") {
+    const cached = getCachedUserProfile();
+    const lastSyncAt = Number(localStorage.getItem(LAST_USER_SYNC_KEY) || "0");
+    const lastUid = localStorage.getItem(LAST_SYNCED_UID_KEY);
+    if (
+      cached &&
+      cached.uid === uid &&
+      lastUid === uid &&
+      Number.isFinite(lastSyncAt) &&
+      Date.now() - lastSyncAt < USER_SYNC_TTL_MS
+    ) {
+      return cached;
+    }
+  }
+
+  const syncKey = force ? `${uid}__force` : uid;
+  const existingPromise = inflightSync.get(syncKey);
   if (existingPromise) return existingPromise;
 
   const promise = syncUserWithBackend()
-    .then((r) => r.user)
+    .then((r) => r.user ?? getCachedUserProfile())
     .finally(() => {
-      inflightSync.delete(uid);
+      inflightSync.delete(syncKey);
     });
 
-  inflightSync.set(uid, promise);
+  inflightSync.set(syncKey, promise);
   return promise;
 }
 

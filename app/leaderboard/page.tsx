@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, Trophy } from "lucide-react";
 import { apiFetch } from "@/lib/apiClient";
@@ -8,37 +8,78 @@ import { useAuth } from "@/lib/useAuth";
 import { LeaderboardEntry } from "@/types";
 
 export default function LeaderboardPage() {
-  const { loading: authLoading } = useAuth();
+  const { profile } = useAuth();
   const [topList, setTopList] = useState<LeaderboardEntry[]>([]);
-  const [myRank, setMyRank] = useState<LeaderboardEntry | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    if (authLoading) return;
+    let cancelled = false;
 
     async function fetchLeaderboard() {
       try {
         const res = await apiFetch<{
           success: boolean;
           topList: LeaderboardEntry[];
-          myRankEntry?: LeaderboardEntry | null;
-        }>("/api/leaderboard?examId=global", { withOptionalAuth: true });
-        setTopList(res.topList || []);
-        setMyRank(res.myRankEntry || null);
+        }>("/api/leaderboard?examId=global");
+        if (!cancelled) {
+          setTopList(res.topList || []);
+        }
       } catch (e) {
         console.error("Leaderboard fetch error:", e);
       } finally {
-        setLoading(false);
+        if (!cancelled) {
+          setLoading(false);
+        }
       }
     }
     fetchLeaderboard();
-  }, [authLoading]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const myStickyRank = useMemo(() => {
+    if (!profile) return null;
+
+    const foundIdx = topList.findIndex((entry) => entry.userId === profile.uid);
+    if (foundIdx !== -1) {
+      const matched = topList[foundIdx];
+      const rankNum = matched.rank > 0 ? matched.rank : foundIdx + 1;
+      return {
+        name: matched.name || profile.name || "Me",
+        score: matched.score,
+        rankLabel: `#${rankNum}`,
+        subtitle: "আপনার বর্তমান অবস্থান",
+      };
+    }
+
+    if ((profile.totalScore || 0) > 0) {
+      return {
+        name: profile.name || "Me",
+        score: profile.totalScore,
+        rankLabel: "1k+",
+        subtitle: "আপনার বর্তমান অবস্থান",
+      };
+    }
+
+    return {
+      name: profile.name || "Me",
+      score: 0,
+      rankLabel: "-",
+      subtitle: "র‍্যাংক পেতে যেকোনো একটি পরীক্ষা দিন",
+    };
+  }, [profile, topList]);
 
   const getRankBadge = (rank: number) => {
     if (rank === 1) return { bg: "bg-amber-400 text-black", border: "border-amber-400/50", label: "🥇" };
     if (rank === 2) return { bg: "bg-gray-300 text-black", border: "border-gray-300/50", label: "🥈" };
     if (rank === 3) return { bg: "bg-amber-700 text-white", border: "border-amber-700/50", label: "🥉" };
-    return { bg: "bg-white/10 text-gray-300", border: "border-transparent", label: rank > 0 ? `#${rank}` : "-" };
+    return {
+      bg: "bg-white/10 text-gray-300",
+      border: "border-transparent",
+      label: rank > 0 ? `#${rank}` : "-",
+    };
   };
 
   return (
@@ -92,7 +133,8 @@ export default function LeaderboardPage() {
           ) : topList.length > 0 ? (
             <div className="flex flex-col gap-2">
               {topList.map((user, idx) => {
-                const badge = getRankBadge(user.rank || idx + 1);
+                const rankVal = user.rank || idx + 1;
+                const badge = getRankBadge(rankVal);
                 return (
                   <div
                     key={user.userId || idx}
@@ -101,7 +143,11 @@ export default function LeaderboardPage() {
                     }`}
                   >
                     <div className="flex items-center gap-3">
-                      <span className={`w-8 h-8 rounded-xl flex items-center justify-center font-black text-xs ${badge.bg}`}>
+                      <span
+                        className={`w-9 h-9 rounded-xl flex items-center justify-center font-black ${
+                          rankVal >= 100 ? "text-[10px]" : "text-xs"
+                        } ${badge.bg}`}
+                      >
                         {badge.label}
                       </span>
                       <span className="font-bold text-sm text-white">{user.name}</span>
@@ -117,24 +163,29 @@ export default function LeaderboardPage() {
         </div>
       </div>
 
-      {myRank && (
+      {myStickyRank && (
         <div className="fixed bottom-20 lg:bottom-4 left-4 right-4 max-w-2xl mx-auto z-30">
           <div className="bg-[#161620]/95 backdrop-blur-md border border-cyan-500/50 rounded-2xl p-3.5 shadow-2xl flex items-center justify-between">
             <div className="flex items-center gap-3">
-              <span className="w-8 h-8 rounded-xl bg-cyan-500 text-black font-black text-xs flex items-center justify-center">
-                {myRank.rank > 0 ? `#${myRank.rank}` : "-"}
+              <span
+                data-card-surface="custom"
+                className={`w-9 h-9 rounded-xl bg-cyan-500 text-black font-black flex items-center justify-center ${
+                  myStickyRank.rankLabel.length >= 3 ? "text-[11px]" : "text-xs"
+                }`}
+              >
+                {myStickyRank.rankLabel}
               </span>
               <div>
                 <div className="flex items-center gap-2">
-                  <span className="font-bold text-sm text-white">{myRank.name}</span>
-                  <span className="text-[9px] font-black bg-cyan-500/20 text-cyan-300 px-1.5 py-0.5 rounded">YOU</span>
+                  <span className="font-bold text-sm text-white">{myStickyRank.name}</span>
+                  <span className="text-[9px] font-black bg-cyan-500/20 text-cyan-300 px-1.5 py-0.5 rounded">
+                    YOU
+                  </span>
                 </div>
-                <span className="text-[10px] text-gray-400">
-                  {myRank.rank === 0 ? "র‍্যাংক পেতে যেকোনো একটি পরীক্ষা দিন" : "আপনার বর্তমান অবস্থান"}
-                </span>
+                <span className="text-[10px] text-gray-400">{myStickyRank.subtitle}</span>
               </div>
             </div>
-            <span className="font-black text-sm text-cyan-400">{myRank.score.toFixed(1)} Pts</span>
+            <span className="font-black text-sm text-cyan-400">{myStickyRank.score.toFixed(1)} Pts</span>
           </div>
         </div>
       )}

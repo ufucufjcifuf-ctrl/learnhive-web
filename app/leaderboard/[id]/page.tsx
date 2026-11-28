@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useParams, useSearchParams, useRouter } from "next/navigation";
 import { ArrowLeft, Trophy, Play } from "lucide-react";
 import Link from "next/link";
@@ -8,32 +8,38 @@ import { findItemDeeply } from "@/lib/layoutService";
 import { createExamSlug } from "@/lib/slugUtils";
 import { apiFetch } from "@/lib/apiClient";
 import { useAuth } from "@/lib/useAuth";
+import { getExamHistory, HistoryRecord } from "@/lib/historyService";
 import { LeaderboardEntry } from "@/types";
 
 export default function ExamSpecificLeaderboardPage() {
   const params = useParams();
   const searchParams = useSearchParams();
   const router = useRouter();
-  const { loading: authLoading } = useAuth();
+  const { profile } = useAuth();
 
   const id = params?.id ? decodeURIComponent(String(params.id)) : "";
   const initialTitle = searchParams.get("title") || "Exam Leaderboard";
 
   const [topList, setTopList] = useState<LeaderboardEntry[]>([]);
-  const [myRank, setMyRank] = useState<LeaderboardEntry | null>(null);
   const [loading, setLoading] = useState(true);
   const [examTitle, setExamTitle] = useState(initialTitle);
   const [resolvedExamId, setResolvedExamId] = useState(id);
+  const [localHistory, setLocalHistory] = useState<HistoryRecord[]>([]);
 
   useEffect(() => {
-    if (authLoading || !id) return;
+    setLocalHistory(getExamHistory());
+  }, []);
+
+  useEffect(() => {
+    if (!id) return;
+    let cancelled = false;
 
     async function loadLeaderboard() {
       setLoading(true);
       try {
         if (!id.startsWith("exam_") && !id.includes(":") && !id.includes("_batch_")) {
           const matchedItem = await findItemDeeply(id).catch(() => null);
-          if (matchedItem) {
+          if (!cancelled && matchedItem) {
             setExamTitle(matchedItem.title);
             setResolvedExamId(matchedItem.command || matchedItem.id);
           }
@@ -43,21 +49,68 @@ export default function ExamSpecificLeaderboardPage() {
           success: boolean;
           examId: string;
           topList: LeaderboardEntry[];
-          myRankEntry?: LeaderboardEntry | null;
-        }>(`/api/leaderboard?examId=${encodeURIComponent(id)}`, { withOptionalAuth: true });
+        }>(`/api/leaderboard?examId=${encodeURIComponent(id)}`);
 
-        setTopList(res.topList || []);
-        setMyRank(res.myRankEntry || null);
-        if (res.examId) setResolvedExamId(res.examId);
+        if (!cancelled) {
+          setTopList(res.topList || []);
+          if (res.examId) setResolvedExamId(res.examId);
+        }
       } catch (err) {
         console.error("Exam leaderboard error:", err);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     }
 
     loadLeaderboard();
-  }, [id, authLoading]);
+    return () => {
+      cancelled = true;
+    };
+  }, [id]);
+
+  const myStickyRank = useMemo(() => {
+    if (!profile) return null;
+
+    const foundIdx = topList.findIndex((entry) => entry.userId === profile.uid);
+    if (foundIdx !== -1) {
+      const matched = topList[foundIdx];
+      const rankNum = matched.rank > 0 ? matched.rank : foundIdx + 1;
+      return {
+        name: matched.name || profile.name || "Me",
+        score: matched.score,
+        rankLabel: `#${rankNum}`,
+        subtitle: "এই পরীক্ষায় আপনার অবস্থান",
+      };
+    }
+
+    const matchingAttempts = localHistory.filter(
+      (h) =>
+        (h.examId && (h.examId === resolvedExamId || h.examId === id)) ||
+        (!h.examId && h.examTitle === examTitle)
+    );
+    const firstAttempt =
+      matchingAttempts.length > 0
+        ? matchingAttempts.reduce((oldest, cur) =>
+            cur.timestamp < oldest.timestamp ? cur : oldest
+          )
+        : null;
+
+    if (firstAttempt) {
+      return {
+        name: profile.name || "Me",
+        score: firstAttempt.score,
+        rankLabel: "100+",
+        subtitle: "এই পরীক্ষায় আপনার অবস্থান",
+      };
+    }
+
+    return {
+      name: profile.name || "Me",
+      score: 0,
+      rankLabel: "-",
+      subtitle: "র‍্যাংক পেতে এই পরীক্ষাটি দিন",
+    };
+  }, [profile, topList, localHistory, resolvedExamId, id, examTitle]);
 
   const getRankBadge = (rank: number) => {
     if (rank === 1) return { bg: "bg-amber-400 text-black", border: "border-amber-400/50", label: "🥇" };
@@ -90,6 +143,7 @@ export default function ExamSpecificLeaderboardPage() {
 
           <Link
             href={`/exam/${encodeURIComponent(cleanExamSlug)}?title=${encodeURIComponent(examTitle)}`}
+            data-card-surface="custom"
             className="flex items-center gap-1.5 bg-cyan-500 hover:bg-cyan-400 text-black px-4 py-2 rounded-2xl text-xs font-black transition shadow-lg shadow-cyan-500/20"
           >
             <Play size={14} className="fill-black" /> পরীক্ষা দিন
@@ -132,7 +186,8 @@ export default function ExamSpecificLeaderboardPage() {
           ) : topList.length > 0 ? (
             <div className="flex flex-col gap-2">
               {topList.map((user, idx) => {
-                const badge = getRankBadge(user.rank || idx + 1);
+                const rankVal = user.rank || idx + 1;
+                const badge = getRankBadge(rankVal);
                 return (
                   <div
                     key={user.userId || idx}
@@ -141,7 +196,11 @@ export default function ExamSpecificLeaderboardPage() {
                     }`}
                   >
                     <div className="flex items-center gap-3">
-                      <span className={`w-8 h-8 rounded-xl flex items-center justify-center font-black text-xs ${badge.bg}`}>
+                      <span
+                        className={`w-9 h-9 rounded-xl flex items-center justify-center font-black ${
+                          rankVal >= 100 ? "text-[10px]" : "text-xs"
+                        } ${badge.bg}`}
+                      >
                         {badge.label}
                       </span>
                       <span className="font-bold text-sm text-white">{user.name}</span>
@@ -159,22 +218,29 @@ export default function ExamSpecificLeaderboardPage() {
         </div>
       </div>
 
-      {myRank && (
+      {myStickyRank && (
         <div className="fixed bottom-20 lg:bottom-4 left-4 right-4 max-w-2xl mx-auto z-30">
           <div className="bg-[#161620]/95 backdrop-blur-md border border-cyan-500/50 rounded-2xl p-3.5 shadow-2xl flex items-center justify-between">
             <div className="flex items-center gap-3">
-              <span className="w-8 h-8 rounded-xl bg-cyan-500 text-black font-black text-xs flex items-center justify-center">
-                #{myRank.rank}
+              <span
+                data-card-surface="custom"
+                className={`w-9 h-9 rounded-xl bg-cyan-500 text-black font-black flex items-center justify-center ${
+                  myStickyRank.rankLabel.length >= 3 ? "text-[11px]" : "text-xs"
+                }`}
+              >
+                {myStickyRank.rankLabel}
               </span>
               <div>
                 <div className="flex items-center gap-2">
-                  <span className="font-bold text-sm text-white">{myRank.name}</span>
-                  <span className="text-[9px] font-black bg-cyan-500/20 text-cyan-300 px-1.5 py-0.5 rounded">YOU</span>
+                  <span className="font-bold text-sm text-white">{myStickyRank.name}</span>
+                  <span className="text-[9px] font-black bg-cyan-500/20 text-cyan-300 px-1.5 py-0.5 rounded">
+                    YOU
+                  </span>
                 </div>
-                <span className="text-[10px] text-gray-400">এই পরীক্ষায় আপনার অবস্থান</span>
+                <span className="text-[10px] text-gray-400">{myStickyRank.subtitle}</span>
               </div>
             </div>
-            <span className="font-black text-sm text-cyan-400">{myRank.score.toFixed(1)} Pts</span>
+            <span className="font-black text-sm text-cyan-400">{myStickyRank.score.toFixed(1)} Pts</span>
           </div>
         </div>
       )}

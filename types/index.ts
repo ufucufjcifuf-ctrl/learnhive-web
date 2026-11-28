@@ -11,6 +11,9 @@ export interface AnswerEntry {
   i: number;
   c: number[];
   e: string;
+  l?: number;
+  p?: number | null;
+  n?: number | null;
 }
 
 export interface Question extends PublicQuestion {

@@ -3,7 +3,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { AnswerEntry, ExamConfig, PublicQuestion, Question } from "@/types";
-import { saveExamHistory } from "@/lib/historyService";
+import { getExamHistory, saveExamHistory } from "@/lib/historyService";
 import { enableExamAntiCheat } from "@/lib/antiCheat";
 import { recordDailyActivity } from "@/lib/streakService";
 import { sounds } from "@/lib/soundEffects";
@@ -11,15 +11,106 @@ import { shuffleArray } from "@/lib/utils";
 import { findItemDeeply } from "@/lib/layoutService";
 import { apiFetch, ApiError, getServerNow } from "@/lib/apiClient";
 import { auth } from "@/lib/firebase";
+import { useAuth } from "@/lib/useAuth";
 import {
   clearExamSessionStorage,
   removeMistakesFromLocal,
   saveWrongMistakesToLocal,
 } from "@/lib/examStorage";
 
+interface ExamQuestionsApiResp {
+  success: boolean;
+  examId: string;
+  title?: string;
+  isLive?: boolean;
+  config?: Partial<ExamConfig>;
+  questions: PublicQuestion[];
+}
+
+interface ExamSolutionsApiResp {
+  success: boolean;
+  isSolutionLocked?: boolean;
+  isExplanationLocked?: boolean;
+  liveEndTimeMs?: number | null;
+  answersMap: Record<string, AnswerEntry>;
+}
+
+async function fetchExamQuestionsSmart(
+  examId: string,
+  preferAuth: boolean
+): Promise<ExamQuestionsApiResp> {
+  const path = `/api/exam/questions?id=${encodeURIComponent(examId)}`;
+  try {
+    return await apiFetch<ExamQuestionsApiResp>(path, {
+      withOptionalAuth: preferAuth,
+    });
+  } catch (err) {
+    if (
+      !preferAuth &&
+      err instanceof ApiError &&
+      (err.status === 401 || err.status === 403) &&
+      auth.currentUser
+    ) {
+      return await apiFetch<ExamQuestionsApiResp>(path, {
+        withOptionalAuth: true,
+      });
+    }
+    throw err;
+  }
+}
+
+async function fetchExamSolutionsSmart(
+  examId: string,
+  preferAuth: boolean,
+  userIsPro: boolean
+): Promise<ExamSolutionsApiResp> {
+  const path = `/api/exam/solutions?id=${encodeURIComponent(examId)}`;
+  try {
+    const res = await apiFetch<ExamSolutionsApiResp>(path, {
+      withOptionalAuth: preferAuth,
+    });
+    if (!preferAuth && res.isExplanationLocked && userIsPro && auth.currentUser) {
+      return await apiFetch<ExamSolutionsApiResp>(path, {
+        withOptionalAuth: true,
+      });
+    }
+    return res;
+  } catch (err) {
+    if (!preferAuth && err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+      const payload = err.data as { isSolutionLocked?: boolean; liveEndTimeMs?: number | null } | undefined;
+      if (payload?.isSolutionLocked) {
+        return {
+          success: false,
+          isSolutionLocked: true,
+          liveEndTimeMs: payload.liveEndTimeMs ?? null,
+          answersMap: {},
+        };
+      }
+      if (auth.currentUser) {
+        return await apiFetch<ExamSolutionsApiResp>(path, {
+          withOptionalAuth: true,
+        });
+      }
+    }
+    if (err instanceof ApiError && err.status === 403) {
+      const payload = err.data as { isSolutionLocked?: boolean; liveEndTimeMs?: number | null } | undefined;
+      if (payload?.isSolutionLocked) {
+        return {
+          success: false,
+          isSolutionLocked: true,
+          liveEndTimeMs: payload.liveEndTimeMs ?? null,
+          answersMap: {},
+        };
+      }
+    }
+    throw err;
+  }
+}
+
 export function useExamLogic(id: string) {
   const searchParams = useSearchParams();
   const router = useRouter();
+  const { user, isPro, loading: authLoading } = useAuth();
 
   const queryTitle = searchParams.get("title");
   const queryLimit = Number(searchParams.get("limit")) || -1;
@@ -36,6 +127,7 @@ export function useExamLogic(id: string) {
   const [questions, setQuestions] = useState<Question[]>([]);
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
+  const [needsAuth, setNeedsAuth] = useState(false);
 
   const [answers, setAnswers] = useState<Record<number, number>>({});
   const [flagged, setFlagged] = useState<Record<number, boolean>>({});
@@ -54,6 +146,8 @@ export function useExamLogic(id: string) {
   const [liveEndTime, setLiveEndTime] = useState<number | null>(paramLiveEnd);
   const [hideSolutionUntilLiveEnds, setHideSolutionUntilLiveEnds] =
     useState<boolean>(paramHideSolution);
+  const [isLiveExam, setIsLiveExam] = useState<boolean>(false);
+  const [requiresAuthExam, setRequiresAuthExam] = useState<boolean>(false);
   const [posMarkState, setPosMarkState] = useState<number>(queryPos);
   const [negMarkState, setNegMarkState] = useState<number>(queryNeg);
 
@@ -90,9 +184,13 @@ export function useExamLogic(id: string) {
   }, []);
 
   useEffect(() => {
+    if (!id || authLoading) return;
+    let cancelled = false;
+
     async function fetchExam() {
       setLoading(true);
       setFetchError(null);
+      setNeedsAuth(false);
       try {
         if (isMistakeRevision) {
           clearExamSessionStorage(decodedRawId);
@@ -102,16 +200,17 @@ export function useExamLogic(id: string) {
             if (queryLimit > 0 && list.length > queryLimit) {
               list = shuffleArray(list).slice(0, queryLimit);
             }
+            if (cancelled) return;
             setQuestions(list);
             const totalSec = queryDuration > 0 ? queryDuration * 60 : list.length * 60;
             totalDurationSecRef.current = totalSec;
             setTimeLeft(totalSec);
             targetEndTimeRef.current = Date.now() + totalSec * 1000;
             examStartTimeRef.current = Date.now();
-          } else {
+          } else if (!cancelled) {
             setFetchError("রিভিশনের জন্য কোনো প্রশ্ন নির্বাচন করা হয়নি।");
           }
-          setLoading(false);
+          if (!cancelled) setLoading(false);
           return;
         }
 
@@ -131,13 +230,7 @@ export function useExamLogic(id: string) {
               const pureId = parts[0].trim();
               const chapterLimit = parts[1] ? Number(parts[1]) : null;
               try {
-                const res = await apiFetch<{
-                  success: boolean;
-                  examId: string;
-                  questions: PublicQuestion[];
-                }>(`/api/exam/questions?id=${encodeURIComponent(pureId)}`, {
-                  withOptionalAuth: true,
-                });
+                const res = await fetchExamQuestionsSmart(pureId, false);
                 return { res, chapterLimit };
               } catch {
                 return null;
@@ -164,6 +257,7 @@ export function useExamLogic(id: string) {
             loadedQuestions.push(...qs);
           }
 
+          if (cancelled) return;
           setCustomChapterIds(Array.from(new Set(chapterIdsForSolutions)));
 
           if (queryDiff !== "ALL") {
@@ -176,6 +270,7 @@ export function useExamLogic(id: string) {
           }
         } else {
           let targetId = decodedRawId;
+          let preferAuth = false;
           const matchedItem = await findItemDeeply(decodedRawId).catch(() => null);
           if (matchedItem) {
             targetId = matchedItem.command || matchedItem.id;
@@ -183,23 +278,33 @@ export function useExamLogic(id: string) {
             if (configDuration <= 0 && matchedItem.examConfig?.durationMinutes) {
               configDuration = matchedItem.examConfig.durationMinutes;
             }
+            const mCfg = matchedItem.examConfig;
+            const now = getServerNow();
+            const mLive = Boolean(
+              mCfg?.startTimeMs &&
+                mCfg?.liveEndTimeMs &&
+                now >= mCfg.startTimeMs &&
+                now <= mCfg.liveEndTimeMs
+            );
+            preferAuth = Boolean(
+              (matchedItem.isPremium || mCfg?.isPremium || mCfg?.isExplanationPremium || mLive) &&
+                auth.currentUser
+            );
           }
 
-          const res = await apiFetch<{
-            success: boolean;
-            examId: string;
-            title: string;
-            isLive?: boolean;
-            config?: Partial<ExamConfig>;
-            questions: PublicQuestion[];
-          }>(`/api/exam/questions?id=${encodeURIComponent(targetId)}`, {
-            withOptionalAuth: true,
-          });
+          const res = await fetchExamQuestionsSmart(targetId, preferAuth);
+          if (cancelled) return;
 
           setCanonicalExamId(res.examId || targetId);
           if (res.title && !queryTitle) setExamTitle(res.title);
 
           const cfg = res.config || {};
+          const liveFlag = Boolean(res.isLive);
+          setIsLiveExam(liveFlag);
+          setRequiresAuthExam(
+            Boolean(cfg.isPremium || cfg.isExplanationPremium || liveFlag || preferAuth)
+          );
+
           if (cfg.liveEndTimeMs) {
             setLiveEndTime(cfg.liveEndTimeMs);
             setHideSolutionUntilLiveEnds(cfg.hideSolutionUntilLiveEnds !== false);
@@ -246,6 +351,8 @@ export function useExamLogic(id: string) {
           loadedQuestions = qs;
         }
 
+        if (cancelled) return;
+
         if (loadedQuestions.length > 0) {
           setQuestions(loadedQuestions);
 
@@ -285,19 +392,30 @@ export function useExamLogic(id: string) {
           setFetchError("কোনো প্রশ্ন পাওয়া যায়নি। ইন্টারনেট সংযোগ চেক করুন।");
         }
       } catch (e: unknown) {
+        if (cancelled) return;
         if (e instanceof ApiError) {
-          setFetchError(e.message);
+          if (e.status === 401 && !auth.currentUser) {
+            setNeedsAuth(true);
+            setFetchError("এই পরীক্ষাটিতে অংশ নিতে অনুগ্রহ করে লগইন করুন।");
+          } else {
+            setFetchError(e.message);
+          }
         } else {
           setFetchError(e instanceof Error ? e.message : "Failed to load exam.");
         }
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     }
 
-    if (id) fetchExam();
+    fetchExam();
+    return () => {
+      cancelled = true;
+    };
   }, [
     id,
+    authLoading,
+    user?.uid,
     decodedRawId,
     isCustomExam,
     isMistakeRevision,
@@ -353,13 +471,14 @@ export function useExamLogic(id: string) {
           try {
             const bundles = await Promise.all(
               targetIds.map((chId) =>
-                apiFetch<{ success: boolean; answersMap: Record<string, AnswerEntry> }>(
-                  `/api/exam/solutions?id=${encodeURIComponent(chId)}`,
-                  { withOptionalAuth: true }
-                )
+                fetchExamSolutionsSmart(chId, requiresAuthExam && Boolean(auth.currentUser), isPro)
               )
             );
             for (const b of bundles) {
+              if (b.isSolutionLocked) {
+                alert("⚠️ লাইভ পরীক্ষা শেষ না হওয়া পর্যন্ত উত্তরসহ বুকমার্ক লক রয়েছে!");
+                return;
+              }
               if (b?.answersMap) Object.assign(cachedSolutionsRef.current, b.answersMap);
             }
             cachedAns = cachedSolutionsRef.current[q.id];
@@ -401,35 +520,17 @@ export function useExamLogic(id: string) {
           console.error("Bookmark Save Error:", e);
         }
       }
-
-      if (auth.currentUser) {
-        if (nextSavedState) {
-          apiFetch("/api/user/bookmarks", {
-            method: "POST",
-            requireAuth: true,
-            body: {
-              questionId: q.id,
-              questionJson: JSON.stringify(questionToSave),
-              subject: examTitle,
-            },
-          }).catch(() => {});
-        } else {
-          apiFetch(`/api/user/bookmarks?questionId=${encodeURIComponent(q.id)}`, {
-            method: "DELETE",
-            requireAuth: true,
-          }).catch(() => {});
-        }
-      }
     },
     [
       bookmarks,
-      examTitle,
       hideSolutionUntilLiveEnds,
       liveEndTime,
       isMistakeRevision,
       isCustomExam,
       customChapterIds,
       canonicalExamId,
+      requiresAuthExam,
+      isPro,
     ]
   );
 
@@ -510,18 +611,34 @@ export function useExamLogic(id: string) {
       let finalIsExplanationLocked = false;
       let finalLiveEnd: number | null = liveEndTime ? liveEndTime + 300_000 : null;
 
+      const history = getExamHistory();
+      const isReattempt = history.some(
+        (h) =>
+          h.examId === canonicalExamId ||
+          (decodedRawId !== canonicalExamId && h.examId === decodedRawId)
+      );
+      const isCurrentlyLive = Boolean(
+        isLiveExam || (liveEndTime && getServerNow() <= liveEndTime + 300_000)
+      );
+
+      // Option A: Server grades ONLY 1st Attempt of Single Official Exam (logged-in) or Live Exam.
+      // Re-attempts, Custom Multi-Chapter, Mistake Revision & Guest Practice grade locally via Edge-Cached solutions.
+      const shouldSubmitToServer = Boolean(
+        !isCustomExam &&
+          !isMistakeRevision &&
+          auth.currentUser &&
+          (isCurrentlyLive || !isReattempt)
+      );
+
       try {
-        if (isCustomExam || isMistakeRevision) {
+        if (!shouldSubmitToServer) {
           const mergedAnsMap: Record<string, AnswerEntry> = {};
 
           if (isCustomExam && customChapterIds.length > 0) {
             const solResults = await Promise.all(
               customChapterIds.map(async (chId) => {
                 try {
-                  return await apiFetch<{ success: boolean; answersMap: Record<string, AnswerEntry> }>(
-                    `/api/exam/solutions?id=${encodeURIComponent(chId)}`,
-                    { withOptionalAuth: true }
-                  );
+                  return await fetchExamSolutionsSmart(chId, false, isPro);
                 } catch (err) {
                   if (err instanceof ApiError && err.status === 403) {
                     return null;
@@ -531,7 +648,22 @@ export function useExamLogic(id: string) {
               })
             );
             for (const sr of solResults) {
-              if (sr?.answersMap) Object.assign(mergedAnsMap, sr.answersMap);
+              if (sr && !sr.isSolutionLocked && sr.answersMap) {
+                Object.assign(mergedAnsMap, sr.answersMap);
+              }
+            }
+          } else if (!isMistakeRevision) {
+            const solRes = await fetchExamSolutionsSmart(
+              canonicalExamId,
+              requiresAuthExam && Boolean(auth.currentUser),
+              isPro
+            );
+            if (solRes.isSolutionLocked) {
+              finalIsSolutionLocked = true;
+              finalLiveEnd = solRes.liveEndTimeMs ? solRes.liveEndTimeMs + 300_000 : finalLiveEnd;
+            } else {
+              finalIsExplanationLocked = Boolean(solRes.isExplanationLocked);
+              Object.assign(mergedAnsMap, solRes.answersMap || {});
             }
           }
 
@@ -539,9 +671,9 @@ export function useExamLogic(id: string) {
           const correctedIds: string[] = [];
 
           solvedQuestions = questions.map((q, idx) => {
-            const ans = isCustomExam ? mergedAnsMap[q.id] : undefined;
+            const ans = isMistakeRevision ? undefined : mergedAnsMap[q.id];
 
-            if (isCustomExam && !ans) {
+            if (!isMistakeRevision && !ans) {
               finalSkipped++;
               return q;
             }
@@ -556,8 +688,9 @@ export function useExamLogic(id: string) {
               : q;
 
             const selected = answers[idx];
-            const pos = hydratedQ.customPositiveMark ?? posMarkState;
-            const neg = hydratedQ.customNegativeMark ?? negMarkState;
+            const pos = ans?.p ?? hydratedQ.customPositiveMark ?? posMarkState;
+            const neg = ans?.n ?? hydratedQ.customNegativeMark ?? negMarkState;
+            const optCount = ans?.l ?? (hydratedQ.options || []).length;
 
             const correctAnswers =
               hydratedQ.correctOptionIndices && hydratedQ.correctOptionIndices.length > 0
@@ -571,71 +704,32 @@ export function useExamLogic(id: string) {
               return hydratedQ;
             }
 
-            const isBonus = hydratedQ.options.length > 0 && correctAnswers.length === 0;
+            const isBonus = optCount > 0 && correctAnswers.length === 0;
 
             if (isBonus) {
               finalCorrect++;
               finalScore += pos;
-              finalGlobalXP += 1.0;
-            } else if (selected === undefined) {
+            } else if (selected === undefined || selected >= optCount) {
               finalSkipped++;
             } else if (correctAnswers.includes(selected)) {
               finalCorrect++;
               finalScore += pos;
-              finalGlobalXP += 1.0;
               if (isMistakeRevision && queryAutoRemove) {
                 correctedIds.push(hydratedQ.id);
               }
             } else {
               finalWrong++;
               finalScore -= neg;
-              finalGlobalXP -= 0.25;
               wrongList.push(hydratedQ);
             }
 
             return hydratedQ;
           });
 
-          if (!isMistakeRevision) {
+          if (!isMistakeRevision && !finalIsSolutionLocked) {
             saveWrongMistakesToLocal(wrongList);
-          } else if (correctedIds.length > 0) {
+          } else if (isMistakeRevision && correctedIds.length > 0) {
             removeMistakesFromLocal(correctedIds);
-          }
-
-          if (auth.currentUser) {
-            if (!isMistakeRevision && wrongList.length > 0) {
-              apiFetch("/api/user/mistakes", {
-                method: "POST",
-                requireAuth: true,
-                body: {
-                  addMistakes: wrongList.slice(0, 50).map((wq) => ({
-                    questionId: wq.id,
-                    examId: "CUSTOM_EXAM",
-                    examTitle,
-                    questionJson: JSON.stringify(wq),
-                  })),
-                },
-              }).catch(() => {});
-            } else if (isMistakeRevision && correctedIds.length > 0) {
-              apiFetch("/api/user/mistakes", {
-                method: "POST",
-                requireAuth: true,
-                body: { removeQuestionIds: correctedIds },
-              }).catch(() => {});
-            }
-
-            apiFetch("/api/analytics/exam-summary", {
-              method: "POST",
-              requireAuth: true,
-              body: {
-                topicId: isMistakeRevision ? "MISTAKE_REVISION" : "CUSTOM_EXAM",
-                topicTitle: examTitle,
-                answered: finalCorrect + finalWrong,
-                correct: finalCorrect,
-                wrong: finalWrong,
-                timeTakenSec,
-              },
-            }).catch(() => {});
           }
         } else {
           const submitRes = await apiFetch<{
@@ -773,6 +867,9 @@ export function useExamLogic(id: string) {
       answers,
       isCustomExam,
       isMistakeRevision,
+      isLiveExam,
+      requiresAuthExam,
+      isPro,
       customChapterIds,
       posMarkState,
       negMarkState,
@@ -808,6 +905,7 @@ export function useExamLogic(id: string) {
     questions,
     loading,
     fetchError,
+    needsAuth,
     answers,
     flagged,
     bookmarks,

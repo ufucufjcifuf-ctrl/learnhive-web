@@ -13,26 +13,6 @@ import {
   WebDrawTool,
   WebTheme,
 } from "@/components/pdf/pdfDrawingUtils";
-import { API_BASE_URL, apiFetch, getAuthToken } from "@/lib/apiClient";
-import { auth } from "@/lib/firebase";
-import type { PersonalNote } from "@/components/NoteAnnotationDrawer";
-
-interface CloudNoteProgressResp {
-  success: boolean;
-  progress: { noteId: string; currentPage: number; totalPages: number; updatedAt: number } | null;
-}
-
-interface CloudNoteAnnotationsResp {
-  success: boolean;
-  items: { pageIndex: number; type: string; contentJson: string; updatedAt: number }[];
-}
-
-interface SyncedTextNotePayload {
-  id: string;
-  content: string;
-  colorHex: string;
-  timestamp: number;
-}
 
 interface ZoomAnchor {
   pageNumber: number;
@@ -120,7 +100,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   const [searching, setSearching] = useState(false);
 
   const [showNoteDrawer, setShowNoteDrawer] = useState(false);
-  const [notesSyncTick, setNotesSyncTick] = useState(0);
   const [noteCountsByPage, setNoteCountsByPage] = useState<Record<number, number>>({});
 
   const [isDrawingMode, setIsDrawingMode] = useState(false);
@@ -149,21 +128,10 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   const tapStartRef = useRef<{ x: number; y: number; time: number; moved: boolean } | null>(null);
   const lastTapRef = useRef<{ x: number; y: number; time: number } | null>(null);
 
-  const lastTokenRef = useRef<string | null>(authToken ?? null);
   const currentPageRef = useRef<number>(1);
   const numPagesRef = useRef<number>(0);
   const suppressObserverRef = useRef<boolean>(false);
-  const userMovedPageRef = useRef<boolean>(false);
-  const dirtyProgressRef = useRef<boolean>(false);
-  const dirtyAnnotationsRef = useRef<Set<string>>(new Set());
   const drawingsRef = useRef<Record<number, WebDrawingStroke[]>>({});
-  const drawingTsRef = useRef<Record<number, number>>({});
-  const notesTsRef = useRef<Record<number, number>>({});
-  const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    if (authToken) lastTokenRef.current = authToken;
-  }, [authToken]);
 
   useEffect(() => {
     currentPageRef.current = currentPage;
@@ -184,108 +152,24 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     return () => clearTimeout(t);
   }, [zoom]);
 
-  const flushCloudSync = useCallback(
-    async (useKeepalive = false) => {
-      if (!auth.currentUser || !noteId) return;
-
-      const token = useKeepalive
-        ? lastTokenRef.current
-        : (await getAuthToken()) || lastTokenRef.current;
-      if (!token) return;
-      lastTokenRef.current = token;
-
-      const dirtyKeys = Array.from(dirtyAnnotationsRef.current);
-      dirtyAnnotationsRef.current.clear();
-
-      if (dirtyKeys.length > 0) {
-        let allPersonalNotes: PersonalNote[] = [];
-        if (typeof window !== "undefined") {
-          try {
-            const raw = localStorage.getItem(`mcq_notes_${noteId}`);
-            if (raw) allPersonalNotes = JSON.parse(raw) as PersonalNote[];
-          } catch {}
-        }
-
-        const updates = dirtyKeys.map((key) => {
-          const [pStr, type] = key.split("|");
-          const pageIndex = Number(pStr);
-          if (type === "PAGE_DRAWING") {
-            const strokes = drawingsRef.current[pageIndex] || [];
-            return {
-              pageIndex,
-              type: "PAGE_DRAWING",
-              contentJson: JSON.stringify(strokes),
-              updatedAt: drawingTsRef.current[pageIndex] || Date.now(),
-            };
-          }
-          const pageNotes = allPersonalNotes
-            .filter((n) => n.pageIndex === pageIndex)
-            .map((n) => ({
-              id: n.id,
-              content: n.content,
-              colorHex: n.colorHex,
-              timestamp: n.timestamp,
-            }));
-          return {
-            pageIndex,
-            type: "PAGE_NOTES",
-            contentJson: JSON.stringify(pageNotes),
-            updatedAt: notesTsRef.current[pageIndex] || Date.now(),
-          };
-        });
-
-        try {
-          await fetch(`${API_BASE_URL}/api/user/note-annotations`, {
-            method: "POST",
-            keepalive: useKeepalive,
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({ noteId, updates }),
-          });
-        } catch {}
-      }
-
-      if (dirtyProgressRef.current && numPagesRef.current > 0) {
-        dirtyProgressRef.current = false;
-        try {
-          await fetch(`${API_BASE_URL}/api/user/note-progress`, {
-            method: "POST",
-            keepalive: useKeepalive,
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({
-              noteId,
-              currentPage: Math.max(0, currentPageRef.current - 1),
-              totalPages: numPagesRef.current,
-              updatedAt: Date.now(),
-            }),
-          });
-        } catch {}
-      }
-    },
-    [noteId]
-  );
-
-  const scheduleCloudSync = useCallback(() => {
-    if (!auth.currentUser || !noteId) return;
-    if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
-    syncTimerRef.current = setTimeout(() => {
-      flushCloudSync(false);
-    }, 3500);
-  }, [noteId, flushCloudSync]);
+  const flushLocalProgress = useCallback(() => {
+    if (typeof window === "undefined" || !noteId || numPagesRef.current <= 0) return;
+    try {
+      localStorage.setItem(
+        `learnhive_pdf_progress_${noteId}`,
+        JSON.stringify({ page: Math.max(0, currentPageRef.current - 1), updatedAt: Date.now() })
+      );
+    } catch {}
+  }, [noteId]);
 
   useEffect(() => {
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
-        flushCloudSync(true);
+        flushLocalProgress();
       }
     };
     const onPageHide = () => {
-      flushCloudSync(true);
+      flushLocalProgress();
     };
 
     document.addEventListener("visibilitychange", onVisibility);
@@ -293,10 +177,9 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     return () => {
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pagehide", onPageHide);
-      if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
-      flushCloudSync(true);
+      flushLocalProgress();
     };
-  }, [flushCloudSync]);
+  }, [flushLocalProgress]);
 
   useEffect(() => {
     const el = scrollContainerRef.current;
@@ -322,11 +205,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         setDrawingsByPage(parsed);
         drawingsRef.current = parsed;
       }
-      const rawDrawingTs = localStorage.getItem(`learnhive_pdf_drawings_ts_${noteId}`);
-      if (rawDrawingTs) drawingTsRef.current = JSON.parse(rawDrawingTs);
-
-      const rawNotesTs = localStorage.getItem(`learnhive_pdf_notes_ts_${noteId}`);
-      if (rawNotesTs) notesTsRef.current = JSON.parse(rawNotesTs);
 
       const savedTheme = localStorage.getItem("learnhive_web_pdf_theme") as WebTheme | null;
       if (savedTheme === "ORIGINAL" || savedTheme === "NIGHT" || savedTheme === "SEPIA") {
@@ -335,19 +213,13 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     } catch {}
   }, [noteId]);
 
-  const handlePageVisible = useCallback(
-    (p: number) => {
-      if (suppressObserverRef.current || isPinchingRef.current) return;
-      if (p !== currentPageRef.current) {
-        userMovedPageRef.current = true;
-        dirtyProgressRef.current = true;
-        setCurrentPage(p);
-        setJumpInput(String(p));
-        scheduleCloudSync();
-      }
-    },
-    [scheduleCloudSync]
-  );
+  const handlePageVisible = useCallback((p: number) => {
+    if (suppressObserverRef.current || isPinchingRef.current) return;
+    if (p !== currentPageRef.current) {
+      setCurrentPage(p);
+      setJumpInput(String(p));
+    }
+  }, []);
 
   const updateVisiblePageFromScroll = useCallback(() => {
     const container = scrollContainerRef.current;
@@ -474,29 +346,21 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     updateVisiblePageFromScroll();
   }, [zoom, updateVisiblePageFromScroll]);
 
-  const jumpToPageNumber = useCallback(
-    (targetPage: number, isUserAction = true) => {
-      const maxP = numPagesRef.current;
-      if (maxP <= 0) return;
-      const clamped = Math.min(maxP, Math.max(1, targetPage));
-      if (isUserAction) {
-        userMovedPageRef.current = true;
-        dirtyProgressRef.current = true;
-        scheduleCloudSync();
-      }
-      suppressObserverRef.current = true;
-      setCurrentPage(clamped);
-      setJumpInput(String(clamped));
-      pageSlotRefs.current[clamped]?.scrollIntoView({
-        behavior: isUserAction ? "smooth" : "auto",
-        block: "start",
-      });
-      setTimeout(() => {
-        suppressObserverRef.current = false;
-      }, 450);
-    },
-    [scheduleCloudSync]
-  );
+  const jumpToPageNumber = useCallback((targetPage: number, isUserAction = true) => {
+    const maxP = numPagesRef.current;
+    if (maxP <= 0) return;
+    const clamped = Math.min(maxP, Math.max(1, targetPage));
+    suppressObserverRef.current = true;
+    setCurrentPage(clamped);
+    setJumpInput(String(clamped));
+    pageSlotRefs.current[clamped]?.scrollIntoView({
+      behavior: isUserAction ? "smooth" : "auto",
+      block: "start",
+    });
+    setTimeout(() => {
+      suppressObserverRef.current = false;
+    }, 450);
+  }, []);
 
   useEffect(() => {
     const container = scrollContainerRef.current;
@@ -802,15 +666,12 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         numPagesRef.current = doc.numPages;
         setLoadingPct(100);
 
-        let localPage = 1;
-        let localUpdatedAt = 0;
         if (typeof window !== "undefined" && noteId) {
           try {
             const rawProg = localStorage.getItem(`learnhive_pdf_progress_${noteId}`);
             if (rawProg) {
-              const parsed = JSON.parse(rawProg) as { page?: number; updatedAt?: number };
-              localPage = Math.min(doc.numPages, Math.max(1, (parsed.page ?? 0) + 1));
-              localUpdatedAt = parsed.updatedAt || 0;
+              const parsed = JSON.parse(rawProg) as { page?: number };
+              const localPage = Math.min(doc.numPages, Math.max(1, (parsed.page ?? 0) + 1));
               setCurrentPage(localPage);
               setJumpInput(String(localPage));
               suppressObserverRef.current = true;
@@ -822,111 +683,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
               }, 120);
             }
           } catch {}
-        }
-
-        if (auth.currentUser && noteId) {
-          getAuthToken().then((t) => {
-            if (t) lastTokenRef.current = t;
-          });
-
-          apiFetch<CloudNoteProgressResp>(`/api/user/note-progress?noteId=${encodeURIComponent(noteId)}`, {
-            requireAuth: true,
-          })
-            .then((res) => {
-              if (cancelled || !res.progress || userMovedPageRef.current) return;
-              if (res.progress.updatedAt > localUpdatedAt) {
-                const cloudPage = Math.min(doc.numPages, Math.max(1, res.progress.currentPage + 1));
-                if (typeof window !== "undefined") {
-                  localStorage.setItem(
-                    `learnhive_pdf_progress_${noteId}`,
-                    JSON.stringify({ page: cloudPage - 1, updatedAt: res.progress.updatedAt })
-                  );
-                }
-                if (cloudPage !== localPage) {
-                  suppressObserverRef.current = true;
-                  setCurrentPage(cloudPage);
-                  setJumpInput(String(cloudPage));
-                  setTimeout(() => {
-                    pageSlotRefs.current[cloudPage]?.scrollIntoView({ behavior: "auto", block: "start" });
-                    setTimeout(() => {
-                      suppressObserverRef.current = false;
-                    }, 400);
-                  }, 120);
-                }
-              }
-            })
-            .catch(() => {});
-
-          apiFetch<CloudNoteAnnotationsResp>(
-            `/api/user/note-annotations?noteId=${encodeURIComponent(noteId)}`,
-            { requireAuth: true }
-          )
-            .then((res) => {
-              if (cancelled || !res.items || res.items.length === 0) return;
-              let drawingsUpdated = false;
-              let notesUpdated = false;
-              const nextDrawings = { ...drawingsRef.current };
-              let allNotes: PersonalNote[] = [];
-              if (typeof window !== "undefined") {
-                try {
-                  const raw = localStorage.getItem(`mcq_notes_${noteId}`);
-                  if (raw) allNotes = JSON.parse(raw) as PersonalNote[];
-                } catch {}
-              }
-
-              for (const item of res.items) {
-                if (item.type === "PAGE_DRAWING") {
-                  const localTs = drawingTsRef.current[item.pageIndex] || 0;
-                  if (item.updatedAt > localTs) {
-                    try {
-                      nextDrawings[item.pageIndex] = JSON.parse(item.contentJson) as WebDrawingStroke[];
-                      drawingTsRef.current[item.pageIndex] = item.updatedAt;
-                      drawingsUpdated = true;
-                    } catch {}
-                  }
-                } else if (item.type === "PAGE_NOTES") {
-                  const localTs = notesTsRef.current[item.pageIndex] || 0;
-                  if (item.updatedAt > localTs) {
-                    try {
-                      const synced = JSON.parse(item.contentJson) as SyncedTextNotePayload[];
-                      allNotes = allNotes.filter((n) => n.pageIndex !== item.pageIndex);
-                      for (const sn of synced) {
-                        if (!sn.content) continue;
-                        allNotes.push({
-                          id: sn.id || `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                          noteId,
-                          pageIndex: item.pageIndex,
-                          content: sn.content,
-                          colorHex: sn.colorHex || "#FFD700",
-                          timestamp: sn.timestamp || item.updatedAt,
-                        });
-                      }
-                      notesTsRef.current[item.pageIndex] = item.updatedAt;
-                      notesUpdated = true;
-                    } catch {}
-                  }
-                }
-              }
-
-              if (drawingsUpdated) {
-                drawingsRef.current = nextDrawings;
-                setDrawingsByPage(nextDrawings);
-                if (typeof window !== "undefined") {
-                  localStorage.setItem(`learnhive_pdf_drawings_${noteId}`, JSON.stringify(nextDrawings));
-                  localStorage.setItem(
-                    `learnhive_pdf_drawings_ts_${noteId}`,
-                    JSON.stringify(drawingTsRef.current)
-                  );
-                }
-              }
-
-              if (notesUpdated && typeof window !== "undefined") {
-                localStorage.setItem(`mcq_notes_${noteId}`, JSON.stringify(allNotes));
-                localStorage.setItem(`learnhive_pdf_notes_ts_${noteId}`, JSON.stringify(notesTsRef.current));
-                setNotesSyncTick((t) => t + 1);
-              }
-            })
-            .catch(() => {});
         }
 
         try {
@@ -1085,24 +841,17 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   }, [pdfDoc, searchInput, jumpToPageNumber]);
 
   const persistDrawings = useCallback(
-    (pageIndex: number, nextMap: Record<number, WebDrawingStroke[]>) => {
+    (nextMap: Record<number, WebDrawingStroke[]>) => {
       drawingsRef.current = nextMap;
       setDrawingsByPage(nextMap);
-      drawingTsRef.current[pageIndex] = Date.now();
-      dirtyAnnotationsRef.current.add(`${pageIndex}|PAGE_DRAWING`);
 
       if (typeof window !== "undefined" && noteId) {
         try {
           localStorage.setItem(`learnhive_pdf_drawings_${noteId}`, JSON.stringify(nextMap));
-          localStorage.setItem(
-            `learnhive_pdf_drawings_ts_${noteId}`,
-            JSON.stringify(drawingTsRef.current)
-          );
         } catch {}
       }
-      scheduleCloudSync();
     },
-    [noteId, scheduleCloudSync]
+    [noteId]
   );
 
   const handleCommitStrokes = useCallback(
@@ -1116,7 +865,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         delete copy[pageIndex];
         return copy;
       });
-      persistDrawings(pageIndex, { ...drawingsRef.current, [pageIndex]: nextStrokes });
+      persistDrawings({ ...drawingsRef.current, [pageIndex]: nextStrokes });
     },
     [persistDrawings]
   );
@@ -1129,20 +878,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     [jumpToPageNumber]
   );
 
-  const handlePageNotesEdited = useCallback(
-    (pageIndex: number) => {
-      notesTsRef.current[pageIndex] = Date.now();
-      dirtyAnnotationsRef.current.add(`${pageIndex}|PAGE_NOTES`);
-      if (typeof window !== "undefined" && noteId) {
-        try {
-          localStorage.setItem(`learnhive_pdf_notes_ts_${noteId}`, JSON.stringify(notesTsRef.current));
-        } catch {}
-      }
-      scheduleCloudSync();
-    },
-    [noteId, scheduleCloudSync]
-  );
-
   const handleUndo = () => {
     const pageIndex = currentPage - 1;
     const stack = undoStacks[pageIndex];
@@ -1152,7 +887,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     const target = stack[stack.length - 1];
     setUndoStacks((u) => ({ ...u, [pageIndex]: stack.slice(0, -1) }));
     setRedoStacks((r) => ({ ...r, [pageIndex]: [...(r[pageIndex] || []), current].slice(-25) }));
-    persistDrawings(pageIndex, { ...drawingsRef.current, [pageIndex]: target });
+    persistDrawings({ ...drawingsRef.current, [pageIndex]: target });
   };
 
   const handleRedo = () => {
@@ -1164,7 +899,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     const target = stack[stack.length - 1];
     setRedoStacks((r) => ({ ...r, [pageIndex]: stack.slice(0, -1) }));
     setUndoStacks((u) => ({ ...u, [pageIndex]: [...(u[pageIndex] || []), current].slice(-25) }));
-    persistDrawings(pageIndex, { ...drawingsRef.current, [pageIndex]: target });
+    persistDrawings({ ...drawingsRef.current, [pageIndex]: target });
   };
 
   const handleClearCurrentPage = () => {
@@ -1365,11 +1100,9 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         currentPage={curPageIndex}
         totalPages={numPages}
         isOpen={showNoteDrawer}
-        syncVersion={notesSyncTick}
         onClose={() => setShowNoteDrawer(false)}
         onJumpToPage={(pIdx) => jumpToPageNumber(pIdx + 1)}
         onNotesChanged={setNoteCountsByPage}
-        onPageNotesEdited={handlePageNotesEdited}
       />
     </div>
   );

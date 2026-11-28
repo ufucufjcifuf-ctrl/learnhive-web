@@ -7,19 +7,75 @@ import { MathText } from "@/components/MathText";
 import { sounds } from "@/lib/soundEffects";
 import { apiFetch, ApiError } from "@/lib/apiClient";
 import { auth } from "@/lib/firebase";
-import { ArrowLeft, Flame, CheckCircle2, XCircle, AlertTriangle } from "lucide-react";
+import { useAuth } from "@/lib/useAuth";
+import { ArrowLeft, Flame, CheckCircle2, XCircle, AlertTriangle, LogIn } from "lucide-react";
+
+interface QuestionsResp {
+  success: boolean;
+  examId: string;
+  questions: PublicQuestion[];
+}
+
+interface SolutionsResp {
+  success: boolean;
+  isSolutionLocked?: boolean;
+  isExplanationLocked?: boolean;
+  answersMap: Record<string, AnswerEntry>;
+}
+
+async function fetchPublicOrAuthedQuestions(examId: string): Promise<QuestionsResp> {
+  const path = `/api/exam/questions?id=${encodeURIComponent(examId)}`;
+  try {
+    return await apiFetch<QuestionsResp>(path);
+  } catch (err) {
+    if (
+      err instanceof ApiError &&
+      (err.status === 401 || err.status === 403) &&
+      auth.currentUser
+    ) {
+      return await apiFetch<QuestionsResp>(path, { withOptionalAuth: true });
+    }
+    throw err;
+  }
+}
+
+async function fetchPublicOrAuthedSolutions(
+  examId: string,
+  userIsPro: boolean
+): Promise<SolutionsResp> {
+  const path = `/api/exam/solutions?id=${encodeURIComponent(examId)}`;
+  try {
+    const res = await apiFetch<SolutionsResp>(path);
+    if (res.isExplanationLocked && userIsPro && auth.currentUser) {
+      return await apiFetch<SolutionsResp>(path, { withOptionalAuth: true });
+    }
+    return res;
+  } catch (err) {
+    if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+      const payload = err.data as { isSolutionLocked?: boolean } | undefined;
+      if (payload?.isSolutionLocked) {
+        return { success: false, isSolutionLocked: true, answersMap: {} };
+      }
+      if (auth.currentUser) {
+        return await apiFetch<SolutionsResp>(path, { withOptionalAuth: true });
+      }
+    }
+    throw err;
+  }
+}
 
 export default function AdaptivePracticePage() {
   const params = useParams();
   const searchParams = useSearchParams();
   const router = useRouter();
+  const { user, isPro, loading: authLoading } = useAuth();
 
   const id = params?.id ? decodeURIComponent(String(params.id)) : "";
   const title = searchParams.get("title") || "Smart AI Practice";
 
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [canonicalExamId, setCanonicalExamId] = useState<string>(id);
+  const [needsAuth, setNeedsAuth] = useState(false);
   const [pools, setPools] = useState<{ A: Question[]; B: Question[]; C: Question[]; D: Question[] }>({
     A: [],
     B: [],
@@ -35,7 +91,6 @@ export default function AdaptivePracticePage() {
   const [totalCount, setTotalCount] = useState(0);
   const [consecutive, setConsecutive] = useState(0);
 
-  const qShownAtRef = useRef<number>(Date.now());
   const nextTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -45,20 +100,25 @@ export default function AdaptivePracticePage() {
   }, []);
 
   useEffect(() => {
+    if (!id || authLoading) return;
+    let cancelled = false;
+
     async function loadQuestions() {
+      setLoading(true);
+      setErrorMsg(null);
+      setNeedsAuth(false);
       try {
         const [qRes, solRes] = await Promise.all([
-          apiFetch<{ success: boolean; examId: string; questions: PublicQuestion[] }>(
-            `/api/exam/questions?id=${encodeURIComponent(id)}`,
-            { withOptionalAuth: true }
-          ),
-          apiFetch<{ success: boolean; answersMap: Record<string, AnswerEntry> }>(
-            `/api/exam/solutions?id=${encodeURIComponent(id)}`,
-            { withOptionalAuth: true }
-          ),
+          fetchPublicOrAuthedQuestions(id),
+          fetchPublicOrAuthedSolutions(id, isPro),
         ]);
 
-        if (qRes.examId) setCanonicalExamId(qRes.examId);
+        if (cancelled) return;
+
+        if (solRes.isSolutionLocked) {
+          setErrorMsg("লাইভ পরীক্ষা শেষ না হওয়া পর্যন্ত স্মার্ট প্র্যাকটিস লক রয়েছে।");
+          return;
+        }
 
         const all: Question[] = (qRes.questions || []).map((pq) => {
           const ans = solRes.answersMap?.[pq.id];
@@ -90,19 +150,28 @@ export default function AdaptivePracticePage() {
         setPools({ A: pA, B: pB, C: pC, D: pD });
         const initial = pB.pop() || pA.pop() || pC.pop() || pD.pop() || null;
         setCurrentQ(initial);
-        qShownAtRef.current = Date.now();
       } catch (e: unknown) {
+        if (cancelled) return;
         if (e instanceof ApiError) {
-          setErrorMsg(e.message);
+          if (e.status === 401 && !auth.currentUser) {
+            setNeedsAuth(true);
+            setErrorMsg("এই স্মার্ট প্র্যাকটিস শুরু করতে অনুগ্রহ করে লগইন করুন।");
+          } else {
+            setErrorMsg(e.message);
+          }
         } else {
           setErrorMsg("স্মার্ট প্র্যাকটিস লোড করা যায়নি।");
         }
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     }
-    if (id) loadQuestions();
-  }, [id]);
+
+    loadQuestions();
+    return () => {
+      cancelled = true;
+    };
+  }, [id, authLoading, user?.uid, isPro]);
 
   const loadNextQuestion = (nextLvl: "A" | "B" | "C" | "D") => {
     setSelectedOpt(null);
@@ -125,15 +194,12 @@ export default function AdaptivePracticePage() {
     }
 
     setCurrentQ(next);
-    qShownAtRef.current = Date.now();
   };
 
   const handleSelect = (idx: number) => {
     if (selectedOpt !== null || !currentQ) return;
     setSelectedOpt(idx);
     setTotalCount((p) => p + 1);
-
-    const timeTakenMs = Date.now() - qShownAtRef.current;
 
     const correctAnswers =
       currentQ.correctOptionIndices && currentQ.correctOptionIndices.length > 0
@@ -144,19 +210,6 @@ export default function AdaptivePracticePage() {
 
     const isBonus = (currentQ.options || []).length > 0 && correctAnswers.length === 0;
     const isCorrect = isBonus || correctAnswers.includes(idx);
-
-    if (auth.currentUser) {
-      apiFetch("/api/analytics/adaptive", {
-        method: "POST",
-        requireAuth: true,
-        body: {
-          examId: canonicalExamId || id,
-          difficulty: currentLevel,
-          isCorrect,
-          timeTakenMs,
-        },
-      }).catch(() => {});
-    }
 
     if (nextTimerRef.current) clearTimeout(nextTimerRef.current);
 
@@ -204,13 +257,35 @@ export default function AdaptivePracticePage() {
       <div className="min-h-screen bg-[#0A0A0E] text-white flex flex-col items-center justify-center p-6 text-center">
         <AlertTriangle size={36} className="text-red-400 mb-3" />
         <p className="text-sm font-bold text-gray-200 mb-4">{errorMsg}</p>
-        <button
-          type="button"
-          onClick={() => router.back()}
-          className="bg-cyan-500 text-black font-extrabold px-5 py-2.5 rounded-xl text-xs"
-        >
-          ফিরে যান
-        </button>
+        <div className="flex flex-wrap items-center justify-center gap-3">
+          {needsAuth && (
+            <button
+              type="button"
+              onClick={() => {
+                const currentPath =
+                  typeof window !== "undefined"
+                    ? `${window.location.pathname}${window.location.search}`
+                    : `/adaptive/${encodeURIComponent(id)}`;
+                router.push(`/login?redirect=${encodeURIComponent(currentPath)}`);
+              }}
+              data-card-surface="custom"
+              className="bg-cyan-500 text-black font-extrabold px-5 py-2.5 rounded-xl text-xs flex items-center gap-1.5"
+            >
+              <LogIn size={14} /> লগইন করুন
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => router.back()}
+            className={
+              needsAuth
+                ? "bg-white/5 border border-white/10 text-gray-200 font-bold px-5 py-2.5 rounded-xl text-xs"
+                : "bg-cyan-500 text-black font-extrabold px-5 py-2.5 rounded-xl text-xs"
+            }
+          >
+            ফিরে যান
+          </button>
+        </div>
       </div>
     );
   }

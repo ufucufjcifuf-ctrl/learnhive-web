@@ -11,6 +11,7 @@ import { AppMainConfig, DashboardItem, PremiumConfig } from "@/types";
 
 export interface AppBundleResponse {
   success: boolean;
+  upToDate?: boolean;
   contentVersion: number;
   mainConfig: AppMainConfig;
   premiumConfig: PremiumConfig;
@@ -20,12 +21,72 @@ export interface AppBundleResponse {
   assetMap: Record<string, string>;
 }
 
+interface RawAppBundleWireResponse {
+  success: boolean;
+  upToDate?: boolean;
+  contentVersion: number;
+  mainConfig?: AppMainConfig;
+  premiumConfig?: PremiumConfig;
+  homeItems?: DashboardItem[];
+  linkedFolders?: Record<string, DashboardItem[]>;
+  searchIndex?: DashboardItem[];
+  assetMap?: Record<string, string>;
+}
+
+const DEFAULT_PREMIUM_CONFIG: PremiumConfig = {
+  instructions: "",
+  whatsappNumber: "",
+  facebookLink: "",
+  packages: [],
+};
+
 const BUNDLE_CACHE_KEY = "learnhive_app_bundle_v2";
 let inflightBundle: Promise<AppBundleResponse | null> | null = null;
 let lastBundleFetchMs = 0;
 
+let inflightPublicConfigs: Promise<{ main: AppMainConfig; premium: PremiumConfig }> | null = null;
+let cachedPublicConfigs: { main: AppMainConfig; premium: PremiumConfig } | null = null;
+let lastPublicConfigFetchMs = 0;
+
 export function cacheEmbeddedTree(_items?: DashboardItem[]): void {
   // Handled centrally by /api/app-bundle cache
+}
+
+function readCachedBundle(): AppBundleResponse | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(BUNDLE_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AppBundleResponse>;
+    if (!parsed || !Array.isArray(parsed.homeItems)) {
+      return null;
+    }
+    return {
+      success: true,
+      upToDate: parsed.upToDate,
+      contentVersion: Number(parsed.contentVersion || 0),
+      mainConfig: parsed.mainConfig || {},
+      premiumConfig: parsed.premiumConfig || DEFAULT_PREMIUM_CONFIG,
+      homeItems: parsed.homeItems,
+      linkedFolders: parsed.linkedFolders || {},
+      searchIndex: parsed.searchIndex,
+      assetMap: parsed.assetMap || {},
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedBundle(bundle: AppBundleResponse): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(BUNDLE_CACHE_KEY, JSON.stringify(bundle));
+  } catch {
+    // Ignore storage quota errors
+  }
+  if (bundle.assetMap && Object.keys(bundle.assetMap).length > 0) {
+    seedAssetImagesCache(bundle.assetMap);
+  }
 }
 
 function flattenSearchableTree(
@@ -57,51 +118,79 @@ function flattenSearchableTree(
 }
 
 export async function getAppBundle(forceRefresh = false): Promise<AppBundleResponse | null> {
-  if (typeof window !== "undefined" && !forceRefresh && Date.now() - lastBundleFetchMs < 60_000) {
-    const raw = localStorage.getItem(BUNDLE_CACHE_KEY);
-    if (raw) {
-      try {
-        return JSON.parse(raw) as AppBundleResponse;
-      } catch {
-        // Continue to network fetch
-      }
+  const cached = readCachedBundle();
+
+  if (
+    typeof window !== "undefined" &&
+    !forceRefresh &&
+    cached &&
+    cached.homeItems.length > 0 &&
+    Date.now() - lastBundleFetchMs < 60_000
+  ) {
+    if (cached.assetMap && Object.keys(cached.assetMap).length > 0) {
+      seedAssetImagesCache(cached.assetMap);
     }
+    return cached;
   }
 
   if (inflightBundle && !forceRefresh) return inflightBundle;
 
-  inflightBundle = apiFetch<AppBundleResponse>("/api/app-bundle", { cache: "no-store" })
-    .then((bundle) => {
-      if (bundle && bundle.success && typeof window !== "undefined") {
+  const canSendVersion = Boolean(!forceRefresh && cached && cached.contentVersion > 0 && cached.homeItems.length > 0);
+  const path = canSendVersion
+    ? `/api/app-bundle?v=${encodeURIComponent(String(cached!.contentVersion))}`
+    : "/api/app-bundle";
+
+  inflightBundle = (async () => {
+    try {
+      let wire = await apiFetch<RawAppBundleWireResponse>(path);
+
+      if (wire?.success && wire.upToDate && cached && cached.homeItems.length > 0) {
+        const merged: AppBundleResponse = {
+          success: true,
+          upToDate: true,
+          contentVersion: wire.contentVersion || cached.contentVersion,
+          mainConfig: wire.mainConfig || cached.mainConfig || {},
+          premiumConfig: wire.premiumConfig || cached.premiumConfig || DEFAULT_PREMIUM_CONFIG,
+          homeItems: cached.homeItems,
+          linkedFolders: cached.linkedFolders || {},
+          searchIndex: cached.searchIndex,
+          assetMap: cached.assetMap || {},
+        };
         lastBundleFetchMs = Date.now();
-        try {
-          localStorage.setItem(BUNDLE_CACHE_KEY, JSON.stringify(bundle));
-        } catch {
-          // Ignore quota error
-        }
-        if (bundle.assetMap) {
-          seedAssetImagesCache(bundle.assetMap);
-        }
+        writeCachedBundle(merged);
+        return merged;
       }
-      return bundle;
-    })
-    .catch((err) => {
+
+      // Safety fallback if server returned upToDate=true but local cache lacked homeItems
+      if (wire?.success && !Array.isArray(wire.homeItems)) {
+        wire = await apiFetch<RawAppBundleWireResponse>("/api/app-bundle");
+      }
+
+      if (wire && wire.success && Array.isArray(wire.homeItems)) {
+        const full: AppBundleResponse = {
+          success: true,
+          upToDate: false,
+          contentVersion: Number(wire.contentVersion || 1),
+          mainConfig: wire.mainConfig || {},
+          premiumConfig: wire.premiumConfig || DEFAULT_PREMIUM_CONFIG,
+          homeItems: wire.homeItems,
+          linkedFolders: wire.linkedFolders || {},
+          searchIndex: wire.searchIndex,
+          assetMap: wire.assetMap || {},
+        };
+        lastBundleFetchMs = Date.now();
+        writeCachedBundle(full);
+        return full;
+      }
+
+      return cached;
+    } catch (err) {
       console.error("Failed to fetch app bundle:", err);
-      if (typeof window !== "undefined") {
-        const raw = localStorage.getItem(BUNDLE_CACHE_KEY);
-        if (raw) {
-          try {
-            return JSON.parse(raw) as AppBundleResponse;
-          } catch {
-            return null;
-          }
-        }
-      }
-      return null;
-    })
-    .finally(() => {
-      inflightBundle = null;
-    });
+      return cached;
+    }
+  })().finally(() => {
+    inflightBundle = null;
+  });
 
   return inflightBundle;
 }
@@ -134,23 +223,47 @@ export async function getPublicConfigs(): Promise<{
   main: AppMainConfig;
   premium: PremiumConfig;
 }> {
-  try {
-    const res = await apiFetch<{ success: boolean; main: AppMainConfig; premium: PremiumConfig }>(
-      "/api/config/public"
-    );
-    return { main: res.main || {}, premium: res.premium || {} };
-  } catch {
-    const bundle = await getAppBundle();
-    return {
-      main: bundle?.mainConfig || {},
-      premium: bundle?.premiumConfig || {
-        instructions: "",
-        whatsappNumber: "",
-        facebookLink: "",
-        packages: [],
-      },
-    };
+  if (cachedPublicConfigs && Date.now() - lastPublicConfigFetchMs < 60_000) {
+    return cachedPublicConfigs;
   }
+
+  const cachedBundle = readCachedBundle();
+  if (cachedBundle && Date.now() - lastBundleFetchMs < 60_000) {
+    const fromBundle = {
+      main: cachedBundle.mainConfig || {},
+      premium: cachedBundle.premiumConfig || DEFAULT_PREMIUM_CONFIG,
+    };
+    cachedPublicConfigs = fromBundle;
+    lastPublicConfigFetchMs = lastBundleFetchMs;
+    return fromBundle;
+  }
+
+  if (inflightPublicConfigs) return inflightPublicConfigs;
+
+  inflightPublicConfigs = (async () => {
+    try {
+      const res = await apiFetch<{ success: boolean; main: AppMainConfig; premium: PremiumConfig }>(
+        "/api/config/public"
+      );
+      const parsed = {
+        main: res.main || {},
+        premium: res.premium || DEFAULT_PREMIUM_CONFIG,
+      };
+      cachedPublicConfigs = parsed;
+      lastPublicConfigFetchMs = Date.now();
+      return parsed;
+    } catch {
+      const bundle = await getAppBundle();
+      return {
+        main: bundle?.mainConfig || {},
+        premium: bundle?.premiumConfig || DEFAULT_PREMIUM_CONFIG,
+      };
+    }
+  })().finally(() => {
+    inflightPublicConfigs = null;
+  });
+
+  return inflightPublicConfigs;
 }
 
 function findFolderInList(items: DashboardItem[], folderId: string): DashboardItem[] | null {

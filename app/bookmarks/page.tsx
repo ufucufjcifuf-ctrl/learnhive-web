@@ -6,62 +6,30 @@ import { useRouter } from "next/navigation";
 import { ArrowLeft, Bookmark, Trash2, Play } from "lucide-react";
 import { MathText } from "@/components/MathText";
 import { Question } from "@/types";
-import { useAuth } from "@/lib/useAuth";
-import { apiFetch } from "@/lib/apiClient";
 
 export default function BookmarksPage() {
   const router = useRouter();
-  const { user, loading: authLoading } = useAuth();
   const [savedQuestions, setSavedQuestions] = useState<Question[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    if (authLoading) return;
-
-    async function loadBookmarks() {
-      let localList: Question[] = [];
-      if (typeof window !== "undefined") {
-        const stored = localStorage.getItem("mcqhub_saved_questions_detail");
-        if (stored) {
-          try {
-            localList = JSON.parse(stored) as Question[];
-          } catch {}
-        }
-      }
-
-      if (user) {
+    let localList: Question[] = [];
+    if (typeof window !== "undefined") {
+      const stored = localStorage.getItem("mcqhub_saved_questions_detail");
+      if (stored) {
         try {
-          const res = await apiFetch<{
-            success: boolean;
-            bookmarks: { question_id: string; question_json: string }[];
-          }>("/api/user/bookmarks", { requireAuth: true });
-
-          const mergedMap = new Map<string, Question>();
-          for (const q of localList) mergedMap.set(q.id, q);
-          for (const row of res.bookmarks || []) {
-            try {
-              const parsed = JSON.parse(row.question_json) as Question;
-              mergedMap.set(parsed.id || row.question_id, parsed);
-            } catch {}
+          const parsed = JSON.parse(stored) as Question[];
+          if (Array.isArray(parsed)) {
+            localList = parsed;
           }
-          const merged = Array.from(mergedMap.values());
-          setSavedQuestions(merged);
-          if (typeof window !== "undefined") {
-            localStorage.setItem("mcqhub_saved_questions_detail", JSON.stringify(merged));
-          }
-          setLoading(false);
-          return;
         } catch {
-          // Fallback to local
+          // Ignore corrupt local cache
         }
       }
-
-      setSavedQuestions(localList);
-      setLoading(false);
     }
-
-    loadBookmarks();
-  }, [user, authLoading]);
+    setSavedQuestions(localList);
+    setLoading(false);
+  }, []);
 
   const removeBookmark = (id: string) => {
     const updated = savedQuestions.filter((q) => q.id !== id);
@@ -69,30 +37,13 @@ export default function BookmarksPage() {
     if (typeof window !== "undefined") {
       localStorage.setItem("mcqhub_saved_questions_detail", JSON.stringify(updated));
     }
-    if (user) {
-      apiFetch(`/api/user/bookmarks?questionId=${encodeURIComponent(id)}`, {
-        method: "DELETE",
-        requireAuth: true,
-      }).catch(() => {});
-    }
   };
 
   const clearAll = () => {
     if (confirm("আপনি কি সমস্ত বুকমার্ক করা প্রশ্ন মুছে ফেলতে চান?")) {
-      const ids = savedQuestions.map((q) => q.id);
       setSavedQuestions([]);
       if (typeof window !== "undefined") {
         localStorage.removeItem("mcqhub_saved_questions_detail");
-      }
-      if (user) {
-        Promise.all(
-          ids.map((id) =>
-            apiFetch(`/api/user/bookmarks?questionId=${encodeURIComponent(id)}`, {
-              method: "DELETE",
-              requireAuth: true,
-            }).catch(() => {})
-          )
-        );
       }
     }
   };

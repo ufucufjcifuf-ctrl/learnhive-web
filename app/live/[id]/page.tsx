@@ -4,16 +4,25 @@ import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useParams, useSearchParams, useRouter } from "next/navigation";
 import { ExamConfig, LeaderboardEntry, PublicQuestion, Question } from "@/types";
 import { recordDailyActivity } from "@/lib/streakService";
-import { apiFetch } from "@/lib/apiClient";
+import { apiFetch, ApiError } from "@/lib/apiClient";
+import { auth } from "@/lib/firebase";
+import { useAuth } from "@/lib/useAuth";
 import { ExamQuestionCard } from "@/components/exam/ExamQuestionCard";
 import { LiveJoinCard } from "@/components/live/LiveJoinCard";
 import { LiveMeritTable, MeritItem } from "@/components/live/LiveMeritTable";
 import { Clock, ArrowRight, ArrowLeft } from "lucide-react";
 
+interface BatchQuestionsResp {
+  success: boolean;
+  config?: Partial<ExamConfig>;
+  questions: PublicQuestion[];
+}
+
 export default function BatchLiveExamPage() {
   const params = useParams();
   const searchParams = useSearchParams();
   const router = useRouter();
+  const { loading: authLoading } = useAuth();
 
   const id = params?.id ? decodeURIComponent(String(params.id)) : "";
   const examTitle = searchParams.get("title") || "Live Batch Exam";
@@ -39,18 +48,30 @@ export default function BatchLiveExamPage() {
   const examStartTimeRef = useRef<number>(Date.now());
 
   useEffect(() => {
+    if (!id || authLoading) return;
+    let cancelled = false;
+
     async function loadBatchQuestions() {
-      if (!id) return;
       setLoadingQuestions(true);
 
       try {
-        const res = await apiFetch<{
-          success: boolean;
-          config?: Partial<ExamConfig>;
-          questions: PublicQuestion[];
-        }>(`/api/exam/questions?id=${encodeURIComponent(id)}`, {
-          withOptionalAuth: true,
-        });
+        const path = `/api/exam/questions?id=${encodeURIComponent(id)}`;
+        let res: BatchQuestionsResp;
+        try {
+          res = await apiFetch<BatchQuestionsResp>(path);
+        } catch (err) {
+          if (
+            err instanceof ApiError &&
+            (err.status === 401 || err.status === 403) &&
+            auth.currentUser
+          ) {
+            res = await apiFetch<BatchQuestionsResp>(path, { withOptionalAuth: true });
+          } else {
+            throw err;
+          }
+        }
+
+        if (cancelled) return;
 
         const list: Question[] = (res.questions || []).map((pq) => ({
           ...pq,
@@ -69,12 +90,15 @@ export default function BatchLiveExamPage() {
       } catch (err) {
         console.error("Batch exam load failed:", err);
       } finally {
-        setLoadingQuestions(false);
+        if (!cancelled) setLoadingQuestions(false);
       }
     }
 
     loadBatchQuestions();
-  }, [id]);
+    return () => {
+      cancelled = true;
+    };
+  }, [id, authLoading]);
 
   useEffect(() => {
     if (!joined || submitted) return;
@@ -89,26 +113,51 @@ export default function BatchLiveExamPage() {
     return () => document.removeEventListener("visibilitychange", handleVisibility);
   }, [joined, submitted]);
 
-  const loadMeritList = useCallback(async () => {
-    setLoadingMerit(true);
-    try {
-      const res = await apiFetch<{ success: boolean; topList: LeaderboardEntry[] }>(
-        `/api/leaderboard?examId=${encodeURIComponent(id)}&mode=LIVE_ONLY`,
-        { cache: "no-store" }
-      );
-      const list: MeritItem[] = (res.topList || []).map((entry) => ({
-        name: entry.name || "Unknown",
-        roll: entry.roll || "N/A",
-        score: Number(entry.score) || 0,
-        timeTakenSec: Number(entry.timeTakenSec) || 0,
-      }));
-      setMeritList(list);
-    } catch (e) {
-      console.error("Merit list error:", e);
-    } finally {
-      setLoadingMerit(false);
-    }
-  }, [id]);
+  const loadMeritList = useCallback(
+    async (justSubmitted?: MeritItem) => {
+      setLoadingMerit(true);
+      try {
+        const res = await apiFetch<{ success: boolean; topList: LeaderboardEntry[] }>(
+          `/api/leaderboard?examId=${encodeURIComponent(id)}&mode=LIVE_ONLY`,
+          { cache: "no-store" }
+        );
+        const list: MeritItem[] = (res.topList || []).map((entry) => ({
+          name: entry.name || "Unknown",
+          roll: entry.roll || "N/A",
+          score: Number(entry.score) || 0,
+          timeTakenSec: Number(entry.timeTakenSec) || 0,
+        }));
+
+        // Ensure current submitter is immediately visible even if 5-min Edge Cache is warm
+        if (justSubmitted) {
+          const cleanRoll = justSubmitted.roll.trim().toLowerCase();
+          const cleanName = justSubmitted.name.trim().toLowerCase();
+          const alreadyInList = list.some(
+            (m) =>
+              m.roll.trim().toLowerCase() === cleanRoll &&
+              m.name.trim().toLowerCase() === cleanName
+          );
+          if (!alreadyInList) {
+            list.push(justSubmitted);
+            list.sort((a, b) => {
+              if (b.score !== a.score) return b.score - a.score;
+              return a.timeTakenSec - b.timeTakenSec;
+            });
+          }
+        }
+
+        setMeritList(list);
+      } catch (e) {
+        console.error("Merit list error:", e);
+        if (justSubmitted) {
+          setMeritList([justSubmitted]);
+        }
+      } finally {
+        setLoadingMerit(false);
+      }
+    },
+    [id]
+  );
 
   const handleSubmitExam = useCallback(
     async (fromTimer = false) => {
@@ -145,7 +194,12 @@ export default function BatchLiveExamPage() {
         setSubmitted(true);
         setSubmitting(false);
         recordDailyActivity();
-        await loadMeritList();
+        await loadMeritList({
+          name: name.trim(),
+          roll: roll.trim(),
+          score: Number(submitRes.score) || 0,
+          timeTakenSec: timeSpent,
+        });
       } catch (e) {
         console.error("Batch result save failed:", e);
         alert(

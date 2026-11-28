@@ -27,6 +27,8 @@ export interface CreateBattleParams {
   mode: BattleMode;
   allowGuests: boolean;
   showExplanation: boolean;
+  selectedQuestionsByExam?: Record<string, string[]>;
+  questionOrder?: string[];
 }
 
 export interface CreateBattleResponse {

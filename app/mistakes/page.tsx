@@ -4,79 +4,39 @@ import React, { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { Question } from "@/types";
 import { MathText } from "@/components/MathText";
-import { useAuth } from "@/lib/useAuth";
-import { apiFetch } from "@/lib/apiClient";
 import { ArrowLeft, BookOpen, Play, Trash2, CheckCircle2 } from "lucide-react";
 
 export default function MistakesPage() {
   const router = useRouter();
-  const { user, loading: authLoading } = useAuth();
   const [mistakes, setMistakes] = useState<Question[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedLimit, setSelectedLimit] = useState(10);
   const [autoRemove, setAutoRemove] = useState(true);
 
   useEffect(() => {
-    if (authLoading) return;
-
-    async function loadMistakes() {
-      let localList: Question[] = [];
-      if (typeof window !== "undefined") {
-        const stored = localStorage.getItem("mcqhub_mistake_bank");
-        if (stored) {
-          try {
-            localList = JSON.parse(stored) as Question[];
-          } catch {}
-        }
-      }
-
-      if (user) {
+    let localList: Question[] = [];
+    if (typeof window !== "undefined") {
+      const stored = localStorage.getItem("mcqhub_mistake_bank");
+      if (stored) {
         try {
-          const res = await apiFetch<{
-            success: boolean;
-            mistakes: { question_id: string; question_json: string }[];
-          }>("/api/user/mistakes", { requireAuth: true });
-
-          const mergedMap = new Map<string, Question>();
-          for (const q of localList) mergedMap.set(q.id, q);
-          for (const row of res.mistakes || []) {
-            try {
-              const parsed = JSON.parse(row.question_json) as Question;
-              mergedMap.set(parsed.id || row.question_id, parsed);
-            } catch {}
+          const parsed = JSON.parse(stored) as Question[];
+          if (Array.isArray(parsed)) {
+            localList = parsed;
           }
-          const merged = Array.from(mergedMap.values());
-          setMistakes(merged);
-          if (typeof window !== "undefined") {
-            localStorage.setItem("mcqhub_mistake_bank", JSON.stringify(merged));
-          }
-          setLoading(false);
-          return;
         } catch {
-          // Fallback to local
+          // Ignore corrupt local cache
         }
       }
-
-      setMistakes(localList);
-      setLoading(false);
     }
-
-    loadMistakes();
-  }, [user, authLoading]);
+    setMistakes(localList);
+    setLoading(false);
+  }, []);
 
   const clearMistakes = () => {
     if (confirm("আপনি কি সমস্ত ভুল প্রশ্নের তালিকা মুছে ফেলতে চান?")) {
-      const ids = mistakes.map((m) => m.id);
       setMistakes([]);
       if (typeof window !== "undefined") {
         localStorage.removeItem("mcqhub_mistake_bank");
-      }
-      if (user && ids.length > 0) {
-        apiFetch("/api/user/mistakes", {
-          method: "POST",
-          requireAuth: true,
-          body: { removeQuestionIds: ids },
-        }).catch(() => {});
       }
     }
   };

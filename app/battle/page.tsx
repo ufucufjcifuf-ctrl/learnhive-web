@@ -6,8 +6,10 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { getAllSearchableItems } from "@/lib/layoutService";
 import { createBattleRoomApi, saveBattleSession } from "@/lib/battleClient";
 import { useAuth } from "@/lib/useAuth";
-import { ApiError } from "@/lib/apiClient";
-import { BattleMode, DashboardItem } from "@/types";
+import { apiFetch, ApiError } from "@/lib/apiClient";
+import { auth } from "@/lib/firebase";
+import { shuffleArray } from "@/lib/utils";
+import { BattleMode, DashboardItem, PublicQuestion } from "@/types";
 import {
   ArrowLeft,
   Bolt,
@@ -30,6 +32,28 @@ const PLAYER_PRESETS = [
   { count: 50, label: "৫০ জন" },
   { count: 100, label: "১০০ জন" },
 ];
+
+interface PublicQuestionsResp {
+  success: boolean;
+  examId: string;
+  questions: PublicQuestion[];
+}
+
+async function fetchBattleChapterQuestions(examId: string): Promise<PublicQuestionsResp> {
+  const path = `/api/exam/questions?id=${encodeURIComponent(examId)}`;
+  try {
+    return await apiFetch<PublicQuestionsResp>(path);
+  } catch (err) {
+    if (
+      err instanceof ApiError &&
+      (err.status === 401 || err.status === 403) &&
+      auth.currentUser
+    ) {
+      return await apiFetch<PublicQuestionsResp>(path, { withOptionalAuth: true });
+    }
+    throw err;
+  }
+}
 
 function BattleHubContent() {
   const router = useRouter();
@@ -123,7 +147,7 @@ function BattleHubContent() {
   const handleCreateRoom = async () => {
     setErrorMsg(null);
     if (!user) {
-      router.push("/login");
+      router.push("/login?redirect=%2Fbattle");
       return;
     }
     if (selectedIds.length === 0) {
@@ -133,15 +157,93 @@ function BattleHubContent() {
 
     setCreating(true);
     try {
-      const combinedExamId = selectedIds.join(",");
+      const specs = selectedIds
+        .flatMap((s) => s.split(","))
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 50);
+
+      const hasSpecificLimits = specs.some((s) => s.includes("|LIMIT|"));
+      const parsedSpecs = specs.map((spec) => {
+        const [rawId, limStr] = spec.split("|LIMIT|");
+        const chLimit = limStr ? Number(limStr) : null;
+        return {
+          rawId: rawId.trim(),
+          chLimit: chLimit && Number.isFinite(chLimit) && chLimit > 0 ? chLimit : null,
+        };
+      });
+
+      const uniqueRawIds = Array.from(new Set(parsedSpecs.map((s) => s.rawId)));
+      const fetchedByRawId = new Map<string, PublicQuestionsResp>();
+      let firstErrorMsg: string | null = null;
+
+      await Promise.all(
+        uniqueRawIds.map(async (rawId) => {
+          try {
+            const resp = await fetchBattleChapterQuestions(rawId);
+            fetchedByRawId.set(rawId, resp);
+          } catch (err) {
+            if (!firstErrorMsg) {
+              firstErrorMsg =
+                err instanceof ApiError
+                  ? err.message
+                  : "পরীক্ষার প্রশ্ন লোড করা যায়নি।";
+            }
+          }
+        })
+      );
+
+      const seenQIds = new Set<string>();
+      const pickedPairs: { canonicalExamId: string; qId: string }[] = [];
+
+      for (const { rawId, chLimit } of parsedSpecs) {
+        const bundle = fetchedByRawId.get(rawId);
+        if (!bundle || !bundle.questions?.length) continue;
+
+        let chosen = shuffleArray(bundle.questions);
+        if (chLimit) {
+          chosen = chosen.slice(0, chLimit);
+        }
+        const canonicalId = bundle.examId || rawId;
+        for (const q of chosen) {
+          if (!seenQIds.has(q.id)) {
+            seenQIds.add(q.id);
+            pickedPairs.push({ canonicalExamId: canonicalId, qId: q.id });
+          }
+        }
+      }
+
+      if (pickedPairs.length === 0) {
+        setErrorMsg(firstErrorMsg || "এই ব্যাটলের জন্য কোনো প্রশ্ন পাওয়া যায়নি।");
+        return;
+      }
+
+      const limitTarget =
+        hasSpecificLimits || questionCount <= 0
+          ? 100
+          : Math.min(Math.max(Math.round(questionCount), 1), 100);
+      const finalPicked = shuffleArray(pickedPairs).slice(0, limitTarget);
+
+      const selectedQuestionsByExam: Record<string, string[]> = {};
+      const questionOrder: string[] = [];
+
+      for (const { canonicalExamId, qId } of finalPicked) {
+        if (!selectedQuestionsByExam[canonicalExamId]) {
+          selectedQuestionsByExam[canonicalExamId] = [];
+        }
+        selectedQuestionsByExam[canonicalExamId].push(qId);
+        questionOrder.push(qId);
+      }
+
+      const combinedExamId = specs.join(",");
       const finalTitle =
         customTitle.trim() ||
-        (selectedIds.length > 1 ? "Custom Group Battle" : "Group Battle");
+        (specs.length > 1 ? "Custom Group Battle" : "Group Battle");
 
       const res = await createBattleRoomApi({
         examId: combinedExamId,
         title: finalTitle,
-        questionCount,
+        questionCount: questionOrder.length,
         timePerQuestion,
         posMark,
         negMark,
@@ -149,6 +251,8 @@ function BattleHubContent() {
         mode,
         allowGuests,
         showExplanation,
+        selectedQuestionsByExam,
+        questionOrder,
       });
 
       saveBattleSession(res.roomId, res.wsUrl, user.uid);
@@ -238,7 +342,7 @@ function BattleHubContent() {
             </div>
             {!authLoading && !user && (
               <Link
-                href="/login"
+                href="/login?redirect=%2Fbattle"
                 data-card-surface="custom"
                 className="flex items-center gap-1.5 bg-cyan-500 hover:bg-cyan-400 text-black font-extrabold px-3.5 py-2 rounded-xl text-xs transition"
               >

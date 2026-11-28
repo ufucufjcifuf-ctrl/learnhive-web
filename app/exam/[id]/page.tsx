@@ -5,7 +5,7 @@ import { useParams, useRouter } from "next/navigation";
 import { ExamQuestionCard } from "@/components/exam/ExamQuestionCard";
 import { ExamOverviewModal, ExamConfirmSubmitModal, ExamExitModal } from "@/components/exam/ExamModals";
 import { ReportModal } from "@/components/ReportModal";
-import { AlertTriangle, ArrowRight, ArrowLeft } from "lucide-react";
+import { AlertTriangle, ArrowRight, ArrowLeft, LogIn } from "lucide-react";
 import { sounds } from "@/lib/soundEffects";
 import { useExamLogic } from "@/hooks/useExamLogic";
 import { ExamHeader } from "@/components/exam/ExamHeader";
@@ -21,6 +21,7 @@ export default function ExamScreen() {
     questions,
     loading,
     fetchError,
+    needsAuth,
     answers,
     flagged,
     bookmarks,
@@ -84,6 +85,14 @@ export default function ExamScreen() {
     }
   }, [handleSubmitExam, submitting]);
 
+  const handleLoginRedirect = () => {
+    const currentPath =
+      typeof window !== "undefined"
+        ? `${window.location.pathname}${window.location.search}`
+        : `/exam/${encodeURIComponent(id)}`;
+    router.push(`/login?redirect=${encodeURIComponent(currentPath)}`);
+  };
+
   if (loading) {
     return (
       <div className="min-h-screen bg-[#0A0A0E] text-white flex flex-col items-center justify-center gap-3">
@@ -99,15 +108,33 @@ export default function ExamScreen() {
         <div className="w-16 h-16 bg-red-500/10 border border-red-500/30 rounded-3xl flex items-center justify-center text-red-400 mb-4">
           <AlertTriangle size={32} />
         </div>
-        <h2 className="text-xl font-bold text-white mb-2">পরীক্ষা লোড করা যায়নি</h2>
+        <h2 className="text-xl font-bold text-white mb-2">
+          {needsAuth ? "লগইন প্রয়োজন" : "পরীক্ষা লোড করা যায়নি"}
+        </h2>
         <p className="text-xs text-gray-400 max-w-sm mb-6 leading-relaxed">{fetchError}</p>
-        <button
-          type="button"
-          onClick={() => router.push("/")}
-          className="bg-cyan-500 text-black font-extrabold px-6 py-2.5 rounded-xl text-xs"
-        >
-          হোমে ফিরে যান
-        </button>
+        <div className="flex flex-wrap items-center justify-center gap-3">
+          {needsAuth && (
+            <button
+              type="button"
+              onClick={handleLoginRedirect}
+              data-card-surface="custom"
+              className="bg-cyan-500 hover:bg-cyan-400 text-black font-extrabold px-6 py-2.5 rounded-xl text-xs flex items-center gap-1.5 transition"
+            >
+              <LogIn size={15} /> লগইন করুন
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => router.push("/")}
+            className={
+              needsAuth
+                ? "bg-white/5 hover:bg-white/10 border border-white/10 text-gray-200 font-bold px-5 py-2.5 rounded-xl text-xs"
+                : "bg-cyan-500 text-black font-extrabold px-6 py-2.5 rounded-xl text-xs"
+            }
+          >
+            হোমে ফিরে যান
+          </button>
+        </div>
       </div>
     );
   }

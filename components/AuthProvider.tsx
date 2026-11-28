@@ -41,7 +41,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setProfile(null);
       return null;
     }
-    const fresh = await fetchUserProfile(current.uid);
+    const fresh = await fetchUserProfile(current.uid, true);
     setProfile(fresh);
     return fresh;
   }, []);
@@ -66,7 +66,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (cached && cached.uid === fbUser.uid) {
           setProfile(cached);
         }
-        const p = await fetchUserProfile(fbUser.uid);
+        const p = await fetchUserProfile(fbUser.uid, false);
         if (auth.currentUser?.uid === fbUser.uid) {
           setProfile(p);
         }

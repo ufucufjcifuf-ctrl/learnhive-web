@@ -6,9 +6,10 @@ import { useParams, useRouter } from "next/navigation";
 import { AnswerEntry, Question } from "@/types";
 import { MathText } from "@/components/MathText";
 import { ReportModal } from "@/components/ReportModal";
-import { apiFetch, getServerNow, syncServerTime } from "@/lib/apiClient";
+import { apiFetch, ApiError, getServerNow, syncServerTime } from "@/lib/apiClient";
 import { auth } from "@/lib/firebase";
 import { useAuth } from "@/lib/useAuth";
+import { saveWrongMistakesToLocal } from "@/lib/examStorage";
 import {
   ArrowLeft,
   CheckCircle2,
@@ -36,10 +37,48 @@ interface ReviewData {
   hideSolutionUntilLiveEnds?: boolean;
 }
 
+interface SolutionsResp {
+  success: boolean;
+  isSolutionLocked?: boolean;
+  isExplanationLocked?: boolean;
+  liveEndTimeMs?: number | null;
+  answersMap: Record<string, AnswerEntry>;
+}
+
+async function fetchSolutionsForReview(
+  examId: string,
+  userIsPro: boolean
+): Promise<SolutionsResp> {
+  const path = `/api/exam/solutions?id=${encodeURIComponent(examId)}`;
+  try {
+    const res = await apiFetch<SolutionsResp>(path);
+    if (res.isExplanationLocked && userIsPro && auth.currentUser) {
+      return await apiFetch<SolutionsResp>(path, { withOptionalAuth: true });
+    }
+    return res;
+  } catch (err) {
+    if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+      const payload = err.data as { isSolutionLocked?: boolean; liveEndTimeMs?: number | null } | undefined;
+      if (payload?.isSolutionLocked) {
+        return {
+          success: false,
+          isSolutionLocked: true,
+          liveEndTimeMs: payload.liveEndTimeMs ?? null,
+          answersMap: {},
+        };
+      }
+      if (auth.currentUser) {
+        return await apiFetch<SolutionsResp>(path, { withOptionalAuth: true });
+      }
+    }
+    throw err;
+  }
+}
+
 export default function ReviewScreen() {
   const { id } = useParams();
   const router = useRouter();
-  const { isPro } = useAuth();
+  const { isPro, loading: authLoading } = useAuth();
 
   const [data, setData] = useState<ReviewData | null>(null);
   const [filter, setFilter] = useState<"ALL" | "WRONG" | "SKIPPED" | "CORRECT">("ALL");
@@ -100,7 +139,7 @@ export default function ReviewScreen() {
   );
 
   useEffect(() => {
-    if (!data || isLocked) return;
+    if (!data || isLocked || authLoading) return;
     const needsLiveHydration = Boolean(data.isSolutionLocked) && !liveHydrationTriedRef.current;
     const needsProExplanationHydration =
       Boolean(data.isExplanationLocked && isPro) && !proHydrationTriedRef.current;
@@ -116,16 +155,30 @@ export default function ReviewScreen() {
     let cancelled = false;
     setHydratingSolutions(true);
 
-    apiFetch<{
-      success: boolean;
-      isExplanationLocked?: boolean;
-      answersMap: Record<string, AnswerEntry>;
-    }>(`/api/exam/solutions?id=${encodeURIComponent(targetExamId)}`, { withOptionalAuth: true })
+    fetchSolutionsForReview(targetExamId, isPro)
       .then((res) => {
-        if (cancelled || !res?.answersMap) return;
-        const hydratedQuestions = data.questions.map((q) => {
+        if (cancelled) return;
+        if (res.isSolutionLocked) {
+          if (res.liveEndTimeMs) {
+            setData((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    isSolutionLocked: true,
+                    hideSolutionUntilLiveEnds: true,
+                    liveEndTime: res.liveEndTimeMs! + 300_000,
+                  }
+                : prev
+            );
+          }
+          return;
+        }
+        if (!res?.answersMap) return;
+
+        const wrongList: Question[] = [];
+        const hydratedQuestions = data.questions.map((q, idx) => {
           const ans = res.answersMap[q.id];
-          return ans
+          const hydratedQ = ans
             ? {
                 ...q,
                 correctOptionIndex: ans.i,
@@ -133,7 +186,22 @@ export default function ReviewScreen() {
                 explanation: ans.e,
               }
             : q;
+
+          if (needsLiveHydration && ans) {
+            const selected = data.answers[idx];
+            const correctAnswers =
+              ans.c && ans.c.length > 0 ? ans.c : ans.i !== -1 ? [ans.i] : [];
+            if (selected !== undefined && correctAnswers.length > 0 && !correctAnswers.includes(selected)) {
+              wrongList.push(hydratedQ);
+            }
+          }
+          return hydratedQ;
         });
+
+        if (wrongList.length > 0) {
+          saveWrongMistakesToLocal(wrongList);
+        }
+
         const updated: ReviewData = {
           ...data,
           questions: hydratedQuestions,
@@ -156,7 +224,7 @@ export default function ReviewScreen() {
     return () => {
       cancelled = true;
     };
-  }, [data, isLocked, isPro, id]);
+  }, [data, isLocked, isPro, authLoading, id]);
 
   const toggleBookmark = (q: Question) => {
     const isCurrentlySaved = Boolean(bookmarks[q.id]);
@@ -177,25 +245,6 @@ export default function ReviewScreen() {
         localStorage.setItem("mcqhub_saved_questions_detail", JSON.stringify(savedList));
       } catch (e) {
         console.error(e);
-      }
-    }
-
-    if (auth.currentUser) {
-      if (!isCurrentlySaved) {
-        apiFetch("/api/user/bookmarks", {
-          method: "POST",
-          requireAuth: true,
-          body: {
-            questionId: q.id,
-            questionJson: JSON.stringify(q),
-            subject: data?.examId || "Review",
-          },
-        }).catch(() => {});
-      } else {
-        apiFetch(`/api/user/bookmarks?questionId=${encodeURIComponent(q.id)}`, {
-          method: "DELETE",
-          requireAuth: true,
-        }).catch(() => {});
       }
     }
   };
